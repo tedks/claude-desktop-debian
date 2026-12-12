@@ -31,6 +31,13 @@ count_enable_features() {
 	echo "$n"
 }
 
+# Skip unless the Turkish UTF-8 locale is installed: its I -> ı
+# lowercasing is what broke ${var,,} matches in #997.
+require_tr_locale() {
+	locale -a 2>/dev/null | grep -qixE 'tr_TR\.utf-?8' \
+		|| skip 'tr_TR.UTF-8 locale not installed'
+}
+
 setup() {
 	TEST_TMP=$(mktemp -d)
 	export TEST_TMP
@@ -60,6 +67,9 @@ setup() {
 	unset CLAUDE_GTK_IM_MODULE
 	unset CLAUDE_PASSWORD_STORE
 	unset CLAUDE_TRAY_USE_DARK_ICON
+	unset CLAUDE_DISABLE_GPU
+	unset CLAUDE_KEEP_AWAKE
+	unset CLAUDE_QUIT_ON_CLOSE
 	# Keep the host's /usr/libexec/qemu-kvm (EL) out of setup_electron_env.
 	export _CLAUDE_QEMU_KVM="$TEST_TMP/no-qemu-kvm"
 	# Keep the host's userns sysctls out of the AppImage sandbox decision
@@ -331,6 +341,50 @@ _launch_in_order() {
 	[[ $status -ne 0 ]]
 }
 
+@test "ensure_portal_app_id_entry: without cmp - unchanged entry is not rewritten" {
+	_portal_setup
+	setup_logging
+	ensure_portal_app_id_entry '/usr/bin/claude-desktop-unofficial'
+	: > "$log_file"
+
+	local saved_path=$PATH
+	_path_without_cmp
+	ensure_portal_app_id_entry '/usr/bin/claude-desktop-unofficial'
+	PATH=$saved_path
+
+	# A failed compare would rewrite the entry and log on every launch.
+	run grep -q 'Wrote portal app-id entry' "$log_file"
+	[[ $status -ne 0 ]]
+	grep -qxF 'Exec="/usr/bin/claude-desktop-unofficial" %u' \
+		"$portal_entry"
+}
+
+@test "ensure_portal_app_id_entry: without cmp - a moved launcher is still written" {
+	_portal_setup
+	ensure_portal_app_id_entry "$HOME/Old/Claude.AppImage"
+
+	local saved_path=$PATH
+	_path_without_cmp
+	ensure_portal_app_id_entry "$HOME/Apps/Claude.AppImage"
+	PATH=$saved_path
+
+	grep -qxF "Exec=\"$HOME/Apps/Claude.AppImage\" %u" "$portal_entry"
+}
+
+@test "_same_text_file: bash fallback matches cmp on equal and different files" {
+	printf 'a\nb\n' > "$TEST_TMP/x"
+	printf 'a\nb\n' > "$TEST_TMP/y"
+	printf 'a\nc\n' > "$TEST_TMP/z"
+	local saved_path=$PATH
+	_path_without_cmp
+	_same_text_file "$TEST_TMP/x" "$TEST_TMP/y"
+	run _same_text_file "$TEST_TMP/x" "$TEST_TMP/z"
+	[[ $status -ne 0 ]]
+	run _same_text_file "$TEST_TMP/x" "$TEST_TMP/missing"
+	[[ $status -ne 0 ]]
+	PATH=$saved_path
+}
+
 # =============================================================================
 # log_message
 # =============================================================================
@@ -569,6 +623,18 @@ _launch_in_order() {
 }
 
 @test "detect_display_backend: Niri case-insensitive detection" {
+	WAYLAND_DISPLAY="wayland-0"
+	XDG_CURRENT_DESKTOP="NIRI"
+	setup_logging
+	detect_display_backend
+	[[ $use_x11_on_wayland == false ]]
+}
+
+@test "detect_display_backend: uppercase NIRI detected under tr_TR (#997)" {
+	# ${var,,} follows the locale: under tr_TR NIRI lowercased to nırı
+	# (dotless ı) and missed *niri*, leaving Niri on XWayland.
+	require_tr_locale
+	export LC_ALL=tr_TR.UTF-8
 	WAYLAND_DISPLAY="wayland-0"
 	XDG_CURRENT_DESKTOP="NIRI"
 	setup_logging
@@ -2451,6 +2517,68 @@ _write_user_config() {
 	[[ $(cat "$slot") == '{"mcpServers":{}}' ]]
 }
 
+# Point PATH at a directory holding only the tools the launcher
+# functions under test need, without cmp: a host without diffutils,
+# such as a stock Fedora container or an AppImage host (#997). The
+# caller restores PATH before using cmp itself.
+_path_without_cmp() {
+	local dir="$TEST_TMP/no-cmp-bin" tool real
+	mkdir -p "$dir"
+	for tool in mkdir cp mv rm cat grep chmod; do
+		real=$(command -v "$tool") || continue
+		ln -sf "$real" "$dir/$tool"
+	done
+	PATH="$dir"
+}
+
+@test "backup_user_config: without cmp - unchanged config backs up once, a changed one rotates" {
+	_write_user_config '{"mcpServers":{}}'
+	setup_logging
+	local saved_path=$PATH
+	_path_without_cmp
+	run command -v cmp
+	[[ $status -ne 0 ]]
+
+	local i
+	for i in {1..3}; do
+		backup_user_config
+	done
+	# Rotating without a compare would treat every launch as a change
+	# and push the last good copy out after five starts (#997).
+	[[ -f "$(_backup_slot claude_desktop_config.json 1)" ]]
+	[[ ! -e "$(_backup_slot claude_desktop_config.json 2)" ]]
+
+	_write_user_config '{"mcpServers":{"x":{}}}'
+	backup_user_config
+	PATH=$saved_path
+
+	[[ $(_backup_body claude_desktop_config.json 1) == '{"mcpServers":{"x":{}}}' ]]
+	[[ $(_backup_body claude_desktop_config.json 2) == '{"mcpServers":{}}' ]]
+	[[ $(grep -c 'Backed up' "$log_file") -eq 2 ]]
+}
+
+@test "backup_user_config: with cmp - unchanged config still backs up once" {
+	command -v cmp || skip 'cmp not installed on this host'
+	_write_user_config '{"mcpServers":{}}'
+	setup_logging
+
+	local i
+	for i in {1..3}; do
+		backup_user_config
+	done
+
+	[[ -f "$(_backup_slot claude_desktop_config.json 1)" ]]
+	[[ ! -e "$(_backup_slot claude_desktop_config.json 2)" ]]
+	[[ $(grep -c 'Backed up' "$log_file") -eq 1 ]]
+}
+
+@test "rpm spec: requires diffutils for the launcher's cmp" {
+	# AutoReqProv is off, so nothing else pulls diffutils in, and stock
+	# Fedora lacks it (#997).
+	grep -qE '^Requires:[[:space:]]+diffutils$' \
+		"$BATS_TEST_DIRNAME/../scripts/packaging/rpm.sh"
+}
+
 @test "backup_user_config: unwritable backup dir - returns 0 silently" {
 	local jail="$TEST_TMP/readonly"
 	mkdir -p "$jail"
@@ -3836,6 +3964,28 @@ EOF
 	setup_tray_icon_env
 	[[ $CLAUDE_TRAY_USE_DARK_ICON == 1 ]]
 	grep -q 'TrayIconLinux-Dark.png' "$log_file"
+}
+
+@test "setup_tray_icon_env: CINNAMON detected under tr_TR (#997)" {
+	# Under tr_TR ${var,,} turned CINNAMON into cınnamon (dotless ı),
+	# which missed *cinnamon* and skipped the dark-panel check.
+	require_tr_locale
+	export LC_ALL=tr_TR.UTF-8
+	unset CLAUDE_TRAY_USE_DARK_ICON
+	export XDG_CURRENT_DESKTOP=CINNAMON
+	mkdir -p "$TEST_TMP/bin"
+	cat > "$TEST_TMP/bin/gsettings" << 'EOF'
+#!/usr/bin/env bash
+if [[ $1 == get && $3 == name ]]; then
+	printf "'Mint-Y-Dark-Aqua'\n"
+fi
+EOF
+	chmod +x "$TEST_TMP/bin/gsettings"
+	PATH="$TEST_TMP/bin:$PATH"
+	log_file="$TEST_TMP/launcher.log"
+	: > "$log_file"
+	setup_tray_icon_env
+	[[ $CLAUDE_TRAY_USE_DARK_ICON == 1 ]]
 }
 
 @test "setup_tray_icon_env: cinnamon light theme leaves env unset" {
