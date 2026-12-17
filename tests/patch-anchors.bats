@@ -191,6 +191,57 @@ function Mnl(e){ED(),e.show(),e.focus()}'
 	[[ "$(cat "$BUILD/index.chunk-test.js")" == "$fixture" ]]
 }
 
+@test "quick-window: a \$ in the window variable is matched literally" {
+	# Minified names may contain $; the escaped name must still match
+	# exactly one site and leave a look-alike name (a$bc) alone.
+	local fixture='function c7(){return!a$b||a$b.isDestroyed()}function wnl(){c7()||a$b.hide()}
+Xa(a$b.webContents,Ja.QUICK_ENTRY),a$b.setAlwaysOnTop(!0,"pop-up-menu"),a$b.webContents
+function z(){q()||a$bc.hide()}'
+	_chunk 'index.chunk-test.js' "$fixture"
+	run patch_quick_window
+	[[ $status -eq 0 ]]
+	[[ $output == *'Found quick window variable: a$b'* ]]
+	grep -qF 'c7()||((process.env.XDG_CURRENT_DESKTOP||"").toLowerCase().includes("kde")?(a$b.blur(),a$b.hide()):a$b.hide())' \
+		"$BUILD/index.chunk-test.js"
+	grep -qF 'q()||a$bc.hide()' "$BUILD/index.chunk-test.js"
+}
+
+@test "quick-window: whitespace after || is still one site" {
+	local fixture="${QW_18_57950/c7()||o7.hide()/c7()|| 	o7.hide()}"
+	_chunk 'index.chunk-test.js' "$fixture"
+	run patch_quick_window
+	[[ $status -eq 0 ]]
+	grep -qF 'c7()||((process.env.XDG_CURRENT_DESKTOP||"").toLowerCase().includes("kde")?(o7.blur(),o7.hide()):o7.hide())' \
+		"$BUILD/index.chunk-test.js"
+}
+
+@test "quick-window: one patched and one unpatched site fails" {
+	# A re-run must not call a half-patched chunk "already patched":
+	# the unpatched copy would ship without the KDE blur.
+	_chunk 'index.chunk-test.js' "$QW_18_57950"
+	patch_quick_window
+	printf '%s\n' 'function x(){c7()||o7.hide()}' \
+		>> "$BUILD/index.chunk-test.js"
+	local before; before="$(cat "$BUILD/index.chunk-test.js")"
+	run patch_quick_window
+	[[ $status -ne 0 ]]
+	[[ $output != *'already patched'* ]]
+	[[ $output == *'found 1 unpatched and 1 patched'* ]]
+	[[ "$(cat "$BUILD/index.chunk-test.js")" == "$before" ]]
+}
+
+@test "quick-window: a longer name ending in the variable is not taken as patched" {
+	# Ao7.blur(),o7.hide() elsewhere must not satisfy the re-run check
+	# for o7.
+	local fixture="$QW_18_57950
+function y(){Ao7.blur(),o7.hide()}"
+	_chunk 'index.chunk-test.js' "$fixture"
+	run patch_quick_window
+	[[ $status -eq 0 ]]
+	[[ $output != *'already patched'* ]]
+	grep -qF '(o7.blur(),o7.hide()):o7.hide())' "$BUILD/index.chunk-test.js"
+}
+
 @test "quick-window: a statement boundary breaks the QUICK_ENTRY anchor" {
 	# Near miss: the same pieces split by `;` must not match, or the
 	# gap would let QUICK_ENTRY anywhere earlier vouch for an unrelated
@@ -459,6 +510,49 @@ async function ERc(e,t,r={a:1}){return await JH(),ZH().status==="supported"&&(B3
 
 @test "cowork C1: third parameter must be a bare {} default" {
 	_chunk 'index.chunk-test.js' "$CB_3ARG_LOOSE"
+	run patch_cowork_bwrap
+	[[ $status -ne 0 ]]
+	[[ $output == *'matched no file'* ]]
+	run grep -qF 'cowork-bwrap-dl' "$BUILD/index.chunk-test.js"
+	[[ $status -ne 0 ]]
+}
+
+# 19.28495.1 shipped bytes for C1 (Jqc): the second parameter gained a
+# `=new AbortController` default, which the head rejected and took the
+# tag build red (#1021). A and B are the 1.46388.2 lines; they did not
+# change shape.
+CB_ABORT='function zxn(){return process.platform,Rxn()}
+(0,t.spawn)(e,["-socket",RGt()],{stdio:["pipe","pipe","pipe"]})
+async function Jqc(e,t=new AbortController,r={}){if(await mU(),gU().status!=="supported")return!1;if(Sa((0,n.join)(rX(),x9t),FH.sha).catch((()=>void 0)),B3)return Q.info("[downloadVM] Download already in progress, waiting..."),GKc?.join(r),B3;if(Yqc())return dqc(iu.Ready),!1;dqc(iu.Downloading);let i=QQn("[downloadVM] The download",r);return t.signal.addEventListener("abort",(()=>i.join())),GKc=i,B3=qqc(e,t).then((e=>(dqc(iu.Ready),e))).catch((e=>{throw dqc(iu.NotDownloaded),BKc(e)})).finally(gKc(t)).finally((()=>{B3=null})),B3}'
+
+@test "cowork C1: applies to the 19.28495.1 AbortController head" {
+	_chunk 'index.chunk-test.js' "$CB_ABORT"
+	run patch_cowork_bwrap
+	[[ $status -eq 0 ]]
+	[[ $output == *'C1: blocked foreground VM download when flagged'* ]]
+	grep -qF 'async function Jqc(e,t=new AbortController,r={}){/*cowork-bwrap-dl*/if(process.platform==="linux"&&process.env.COWORK_VM_BACKEND==="bwrap"){return!1}if(await mU(),' \
+		"$BUILD/index.chunk-test.js"
+}
+
+@test "cowork C1: AbortController head is idempotent on re-run" {
+	_chunk 'index.chunk-test.js' "$CB_ABORT"
+	patch_cowork_bwrap
+	local first; first="$(cat "$BUILD/index.chunk-test.js")"
+	run patch_cowork_bwrap
+	[[ $status -eq 0 ]]
+	[[ $output == *'C1: foreground download block already applied'* ]]
+	[[ "$(cat "$BUILD/index.chunk-test.js")" == "$first" ]]
+}
+
+# The same head with another second-parameter default. Not a shape
+# upstream has shipped: it is here so the allowance stays exactly
+# `=new AbortController` and cannot be loosened to any default unnoticed.
+CB_ABORT_LOOSE='function zxn(){return process.platform,Rxn()}
+(0,t.spawn)(e,["-socket",RGt()],{stdio:["pipe","pipe","pipe"]})
+async function Jqc(e,t=null,r={}){if(await mU(),gU().status!=="supported")return!1;if(B3)return Q.info("[downloadVM] Download already in progress, waiting..."),B3;return qqc(e,t)}'
+
+@test "cowork C1: second parameter default must be new AbortController" {
+	_chunk 'index.chunk-test.js' "$CB_ABORT_LOOSE"
 	run patch_cowork_bwrap
 	[[ $status -ne 0 ]]
 	[[ $output == *'matched no file'* ]]
