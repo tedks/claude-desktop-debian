@@ -33,6 +33,7 @@
   autoPatchelfHook,
   addDriverRunpath,
   makeWrapper,
+  wrapGAppsHook3,
   asar,
   # DT_NEEDED of the main Electron ELF (objdump -p on 1.18286.0)
   alsa-lib,
@@ -88,7 +89,7 @@
 let
   # Bumped automatically by .github/workflows/check-claude-version.yml;
   # mirrors OFFICIAL_DEB_VERSION in scripts/setup/official-deb.sh.
-  version = "20.3155.1";
+  version = "20.3155.2";
 
   poolBase = "https://downloads.claude.ai/claude-desktop/apt/stable/pool/main/c/claude-desktop";
 
@@ -149,11 +150,11 @@ let
   srcs = {
     x86_64-linux = {
       url = "${poolBase}/claude-desktop_${version}_amd64.deb";
-      hash = "sha256-tBgsN6OKmKSLSODVePSlr5fsaZT53FkKNIfuDsQnaoI=";
+      hash = "sha256-6ZmRvvOIW1AjfAq9ZSWdLFAfHU+GY478cIMg8OnbzdA=";
     };
     aarch64-linux = {
       url = "${poolBase}/claude-desktop_${version}_arm64.deb";
-      hash = "sha256-cgl464rlQfIKla+iNdq66eW9p1ESd1v525/yB5ScqUg=";
+      hash = "sha256-D04pnb/9nOx7yWvjzf2+TwV2+h4kVZ8wyqJ/992zzmc=";
     };
   };
 in
@@ -170,6 +171,7 @@ stdenv.mkDerivation {
     dpkg
     autoPatchelfHook
     makeWrapper
+    wrapGAppsHook3
     asar
   ];
 
@@ -263,7 +265,9 @@ stdenv.mkDerivation {
     # the correct one for any that did.
     mkdir -p $out
     cp -a usr/lib usr/share $out/
-    makeWrapper $out/lib/claude-desktop/claude-desktop \
+    # makeShellWrapper: the GApps hook makes makeWrapper the binary
+    # variant, which has no --run.
+    makeShellWrapper $out/lib/claude-desktop/claude-desktop \
       $out/bin/claude-desktop \
       --prefix VK_ADD_DRIVER_FILES : \
         "${addDriverRunpath.driverLink}/share/vulkan/icd.d" \
